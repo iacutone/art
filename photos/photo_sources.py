@@ -4,24 +4,29 @@ Where the weekly photos come from.
 Each source returns the photos taken in [week_start, week_end) as local files,
 so rating and printing work the same whichever source is used:
 
-- SynologyPhotosSource scans the Synology Photos folders on the mounted NAS.
+- SynologyPhotosSource scans the Synology Photos folders on the NAS, mounting
+  its SMB share first if needed (NasShare).
 - AmazonPhotosSource downloads the week's photos from Amazon Photos into a
   working directory, using the same web API the Amazon Photos site uses.
 """
 
+import getpass
 import hashlib
 import json
 import logging
 import os
+import re
+import subprocess
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional
+from urllib.parse import quote
 
 import requests
 from PIL import Image
 
-from ollama_client import HEIF_SUPPORTED
+from vision_rating import HEIF_SUPPORTED
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".tiff", ".tif"}
 
@@ -88,21 +93,119 @@ def warn_if_no_heif() -> None:
 # ----- Synology Photos --------------------------------------------------------
 
 
+class NasShare:
+    """The NAS's SMB share, mounted while the photos are being rated and printed.
+
+    If the share is already mounted (at mount_point, or by Finder under
+    /Volumes) that mount is used and left alone. Otherwise it is mounted at
+    mount_point with mount_smbfs, using the password saved in the login
+    Keychain for this host and user, and unmount() unmounts it again.
+    """
+
+    def __init__(self, host: str, user: Optional[str], share: str, mount_point: str):
+        self.host = host
+        self.user = user or getpass.getuser()
+        self.share = share
+        self.mount_point = Path(os.path.expanduser(mount_point))
+        self.mounted_here = False
+        self.path = self.mount_point
+
+    def find_existing_mount(self) -> Optional[Path]:
+        """Where the share is already mounted, e.g. /Volumes/home after connecting in Finder."""
+        out = subprocess.run(["mount"], capture_output=True, text=True).stdout
+        pattern = re.compile(
+            rf"^//(?:[^@\s]+@)?{re.escape(self.host)}/{re.escape(quote(self.share))} on (.+) \(smbfs",
+            re.IGNORECASE,
+        )
+        for line in out.splitlines():
+            match = pattern.match(line)
+            if match:
+                return Path(match.group(1))
+        return None
+
+    def keychain_password(self) -> Optional[str]:
+        """The SMB password saved by Finder ("Remember this password") or by setup --configure."""
+        result = subprocess.run(
+            ["security", "find-internet-password", "-s", self.host, "-a", self.user, "-w"],
+            capture_output=True, text=True,
+        )
+        return result.stdout.rstrip("\n") if result.returncode == 0 else None
+
+    def mount(self) -> None:
+        if os.path.ismount(self.mount_point):
+            return
+        existing = self.find_existing_mount()
+        if existing:
+            logger.info(f"Using the NAS share already mounted at {existing}")
+            self.path = existing
+            return
+
+        password = self.keychain_password()
+        if password is None:
+            logger.warning(f"No Keychain password for {self.user}@{self.host}; trying to mount without one")
+        self.mount_point.mkdir(parents=True, exist_ok=True)
+        credentials = quote(self.user, safe="") + (f":{quote(password, safe='')}" if password else "")
+        url = f"//{credentials}@{self.host}/{quote(self.share)}"
+        logger.info(f"Mounting //{self.user}@{self.host}/{self.share} at {self.mount_point}")
+        try:
+            # The password is only in mount_smbfs's arguments while it starts up.
+            result = subprocess.run(
+                ["mount_smbfs", "-N", url, str(self.mount_point)],
+                capture_output=True, text=True, timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            raise PhotoSourceError(f"Timed out mounting the NAS at {self.host} (is it on?)")
+        if result.returncode != 0:
+            error = result.stderr.strip()
+            if password:
+                error = error.replace(quote(password, safe=""), "***").replace(password, "***")
+            raise PhotoSourceError(
+                f"Could not mount //{self.user}@{self.host}/{self.share}: {error}. "
+                "Check the NAS is on, and save its password with ./setup_photo_selector.sh --configure."
+            )
+        self.mounted_here = True
+
+    def unmount(self) -> None:
+        if self.mounted_here:
+            subprocess.run(["umount", str(self.mount_point)], capture_output=True)
+            self.mounted_here = False
+
+    def resolve(self, photo_dir: Path) -> Path:
+        """Map a folder under mount_point to where the share is actually mounted."""
+        try:
+            return self.path / photo_dir.relative_to(self.mount_point)
+        except ValueError:
+            return photo_dir
+
+
 class SynologyPhotosSource:
-    """Scans Synology Photos folders on the NAS mounted locally (e.g. ~/nas-home)."""
+    """Scans Synology Photos folders on the NAS, mounting its SMB share if needed."""
 
     name = "Synology Photos"
 
-    def __init__(self, photo_dirs: List[str]):
+    def __init__(self, photo_dirs: List[str], nas: Optional[NasShare] = None):
         self.photo_dirs = [Path(os.path.expanduser(d)) for d in photo_dirs]
+        self.nas = nas
 
     def collect(self, week_start: datetime, week_end: datetime, workdir: Path) -> List[Photo]:
         warn_if_no_heif()
+        if self.nas is None:
+            return self.scan(self.photo_dirs, week_start, week_end)
+        # Rating and printing read the files after collect() returns, so the
+        # share stays mounted until close().
+        self.nas.mount()
+        return self.scan([self.nas.resolve(d) for d in self.photo_dirs], week_start, week_end)
+
+    def close(self) -> None:
+        if self.nas is not None:
+            self.nas.unmount()
+
+    def scan(self, photo_dirs: List[Path], week_start: datetime, week_end: datetime) -> List[Photo]:
         start_ts = week_start.timestamp()
         photos: List[Photo] = []
         seen_hashes = set()
 
-        for photo_dir in self.photo_dirs:
+        for photo_dir in photo_dirs:
             if not photo_dir.exists():
                 logger.warning(f"Photo directory does not exist (is the NAS mounted?): {photo_dir}")
                 continue
@@ -143,9 +246,6 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
-# EXIF capture times have no time zone, while Amazon's dates are UTC, so the
-# candidate list is widened by this much before filtering on EXIF dates.
-DATE_SLACK = timedelta(days=1)
 
 
 def parse_amazon_date(value: Optional[str]) -> Optional[datetime]:
@@ -157,6 +257,10 @@ def parse_amazon_date(value: Optional[str]) -> Optional[datetime]:
     except ValueError:
         return None
 
+
+# EXIF capture times have no time zone, while Amazon's dates are UTC, so the
+# candidate list is widened by this much before filtering on EXIF dates.
+DATE_SLACK = timedelta(days=1)
 
 # Cookie region suffix -> Amazon domain, where they differ.
 AMAZON_DOMAINS = {"uk": "co.uk", "jp": "co.jp", "au": "com.au", "br": "com.br", "mx": "com.mx"}
@@ -276,6 +380,9 @@ class AmazonPhotosSource:
                     f.write(chunk)
         return dest
 
+    def close(self) -> None:
+        pass  # downloads live in the caller's workdir
+
     def collect(self, week_start: datetime, week_end: datetime, workdir: Path) -> List[Photo]:
         warn_if_no_heif()
         self.connect()
@@ -327,5 +434,7 @@ def make_source(config: dict):
         amazon = config["amazon_photos"]
         return AmazonPhotosSource(amazon["cookies_file"], amazon.get("cookies"))
     if source == "synology":
-        return SynologyPhotosSource(config["photo_dirs"])
+        nas = config["nas"]
+        share = NasShare(nas["host"], nas.get("user"), nas["share"], nas["mount_point"]) if nas.get("host") else None
+        return SynologyPhotosSource(config["photo_dirs"], share)
     raise ValueError(f"photo_source must be one of {', '.join(SOURCES)}, not {source!r}")
