@@ -101,30 +101,52 @@ echo "🔧 Saved printer_name=\"$printer_name\" to $CONFIG"
 echo ""
 echo "🧪 Printer status: $(lpstat -p "$printer_name" | head -n1)"
 echo ""
-echo "📄 Paper sizes this printer supports (set one as print_options.media in config.json,"
+echo "📄 Paper sizes this printer supports (set one as print_options.PageSize in config.json,"
 echo "   e.g. \"na_index-4x6_4x6in\" for 4x6 photo paper):"
-lpoptions -p "$printer_name" -l 2>/dev/null | grep -iE '^(media|PageSize)' | cut -c1-300 || echo "   (not available)"
+lpoptions -p "$printer_name" -l 2>/dev/null | grep -iE '^(media|PageSize)' | cut -c1-400 || echo "   (not available)"
 echo ""
 
-read -r -p "Print a test page now? (y/n): " test_print
+read -r -p "Print a test photo now? (y/n): " test_print
 if [[ $test_print == [Yy]* ]]; then
-    test_page="$(mktemp -t canon_test)"
-    cat > "$test_page" << EOF
-Canon PIXMA G620 Test Page
-Weekly Photo Selector System
-============================
-
-If you can read this, the printer is set up correctly.
-
-Queue: $printer_name
-Date:  $(date)
+    # Print a photo-sized test image with the same paper size and options as the
+    # weekly run (print_options in config.json). A page in a different size than
+    # the loaded paper makes the printer stop with a paper mismatch error.
+    test_dir="$(mktemp -d -t canon_test)"
+    lpr_options="$("$SYSTEM_DIR/venv/bin/python" - "$CONFIG" "$test_dir/test.jpg" "$printer_name" << 'EOF'
+import json, sys
+from datetime import datetime
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+config_path, out, queue = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+options = {"PageSize": "4x6.Borderless", "MediaType": None, "print-scaling": "fill", "print-quality": "5", "media": None}
+if config_path.exists():
+    options.update(json.loads(config_path.read_text()).get("print_options", {}))
+img = Image.new("RGB", (1800, 1200), "white")  # 6x4 in at 300 dpi
+draw = ImageDraw.Draw(img)
+width = img.width // 6
+for i, color in enumerate(["#00a0e0", "#e0007a", "#ffe000", "#202020", "#e03020", "#30a040"]):
+    draw.rectangle([i * width, 0, (i + 1) * width, 500], fill=color)
+for x in range(0, img.width, 4):  # gray ramp
+    shade = round(255 * x / img.width)
+    draw.line([x, 520, x, 640], fill=(shade, shade, shade), width=4)
+font = ImageFont.load_default(size=64)
+draw.text((60, 700), "Weekly Photo Selector test print", fill="black", font=font)
+draw.text((60, 800), f"Queue {queue}, paper {options.get('PageSize') or options.get('media') or 'printer default'}", fill="black", font=font)
+draw.text((60, 900), datetime.now().strftime("%Y-%m-%d %H:%M"), fill="black", font=font)
+img.save(out, quality=95)
+print(" ".join(f"-o {k}={v}" for k, v in options.items() if v is not None))
 EOF
-    if lpr -P "$printer_name" -T "Photo selector test page" "$test_page"; then
-        echo "✅ Test page sent. Check the printer."
+)"
+    echo "   Sending a 6x4 test photo with: $lpr_options"
+    # shellcheck disable=SC2086  # lpr_options is a list of -o key=value words
+    if lpr -P "$printer_name" -T "Photo selector test photo" $lpr_options "$test_dir/test.jpg"; then
+        echo "✅ Test photo sent. Check the printer."
+        echo "   If nothing prints, look at the printer's screen. A paper size message means the"
+        echo "   loaded paper doesn't match print_options.PageSize in $CONFIG."
     else
-        echo "❌ Failed to send the test page."
+        echo "❌ Failed to send the test photo."
     fi
-    rm -f "$test_page"
+    rm -rf "$test_dir"
 fi
 
 echo ""

@@ -1,10 +1,12 @@
 #!/bin/bash
 # Weekly Photo Selector setup: installs the scripts into ~/weekly-photo-selector,
-# creates a Python virtualenv, pulls a vision model and schedules the weekly
-# run with launchd (Sundays at 10 PM local time).
+# creates a Python virtualenv and schedules the weekly run with launchd
+# (Fridays at 3 PM Eastern). Photos are rated with Apple's built-in Vision
+# framework, so there is no model server or model download.
 #
 #   ./setup_photo_selector.sh              # install (asks for photo source settings the first time)
-#   ./setup_photo_selector.sh --configure  # only change photo source settings, e.g. fresh Amazon cookies
+#   ./setup_photo_selector.sh --configure  # only change photo source settings, e.g. the NAS
+#                                          # password or fresh Amazon cookies
 
 set -euo pipefail
 
@@ -13,9 +15,15 @@ SYSTEM_DIR="$HOME/weekly-photo-selector"
 VENV="$SYSTEM_DIR/venv"
 LABEL="com.weekly-photo-selector"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-VISION_MODEL="llama3.2-vision:latest"
 ENV_FILE="$SYSTEM_DIR/photo-selector.env"
 DEFAULT_SYNOLOGY_DIRS="~/nas-home/Photos/MobileBackup:~/nas-home/Photos/phockup"
+DEFAULT_NAS_HOST="192.168.1.182"
+DEFAULT_NAS_SHARE="home"
+# launchd runs jobs in the Mac's own time zone, so the schedule is 3 PM Eastern
+# only while the Mac is set to it.
+SCHEDULE_WEEKDAY=5  # Friday
+SCHEDULE_HOUR=15
+SCHEDULE_TZ="America/New_York"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 # Current value of KEY in the env file, or empty.
@@ -70,8 +78,12 @@ $(env_line AMAZON_PHOTOS_SESSION_ID "$SESSION_ID")
 $(env_line AMAZON_PHOTOS_UBID "$UBID")
 $(env_line AMAZON_PHOTOS_AT "$AT")
 
-# Synology Photos folders on the mounted NAS, separated by ':'
+# Synology Photos folders, separated by ':'. ~/nas-home is where the NAS's SMB
+# share is mounted for each run (the password is kept in your login Keychain).
 $(env_line SYNOLOGY_PHOTO_DIRS "$SYNOLOGY_DIRS")
+$(env_line SYNOLOGY_NAS_HOST "$NAS_HOST")
+$(env_line SYNOLOGY_NAS_USER "$NAS_USER")
+$(env_line SYNOLOGY_NAS_SHARE "$NAS_SHARE")
 
 # CUPS printer queue; empty uses printer_name from config.json
 $(env_line PHOTO_SELECTOR_PRINTER "$PRINTER")
@@ -90,6 +102,30 @@ load_env_values() {
     AT="$(current AMAZON_PHOTOS_AT)"
     SYNOLOGY_DIRS="$(current SYNOLOGY_PHOTO_DIRS)"; SYNOLOGY_DIRS="${SYNOLOGY_DIRS:-$DEFAULT_SYNOLOGY_DIRS}"
     PRINTER="$(current PHOTO_SELECTOR_PRINTER)"
+    NAS_HOST="$(current SYNOLOGY_NAS_HOST)"; NAS_HOST="${NAS_HOST:-$DEFAULT_NAS_HOST}"
+    NAS_USER="$(current SYNOLOGY_NAS_USER)"; NAS_USER="${NAS_USER:-$USER}"
+    NAS_SHARE="$(current SYNOLOGY_NAS_SHARE)"; NAS_SHARE="${NAS_SHARE:-$DEFAULT_NAS_SHARE}"
+}
+
+# Save the NAS password in the login Keychain, where the weekly run looks it up.
+# Finder's "Remember this password" saves it in the same place.
+configure_nas_password() {
+    if security find-internet-password -s "$NAS_HOST" -a "$NAS_USER" > /dev/null 2>&1; then
+        echo "   🔑 A Keychain password for $NAS_USER@$NAS_HOST is already saved."
+        local reply
+        read -r -p "   Replace it? (y/N): " reply
+        [[ $reply == [Yy]* ]] || return 0
+        security delete-internet-password -s "$NAS_HOST" -a "$NAS_USER" > /dev/null
+    fi
+    echo "   Enter the DSM password for $NAS_USER. It's stored only in your login Keychain."
+    # -w last makes security prompt for the password, so it never appears in a command line.
+    # -T lets /usr/bin/security read it during the scheduled run without a dialog.
+    if security add-internet-password -s "$NAS_HOST" -a "$NAS_USER" -r "smb " \
+            -l "$NAS_HOST (weekly photo selector)" -T /usr/bin/security -w; then
+        echo "   🔑 Saved."
+    else
+        echo "   ⚠️  Could not save the password; the scheduled run won't be able to mount the NAS."
+    fi
 }
 
 # ask_var VAR PROMPT DEFAULT [secret]: like ask, but uses VAR from your shell without asking.
@@ -131,7 +167,11 @@ configure_sources() {
         fi
     else
         echo ""
+        NAS_HOST="$(ask_var SYNOLOGY_NAS_HOST "NAS address" "$NAS_HOST")"
+        NAS_USER="$(ask_var SYNOLOGY_NAS_USER "NAS (DSM) user name" "$NAS_USER")"
+        NAS_SHARE="$(ask_var SYNOLOGY_NAS_SHARE "SMB share to mount at ~/nas-home" "$NAS_SHARE")"
         SYNOLOGY_DIRS="$(ask_var SYNOLOGY_PHOTO_DIRS "Synology Photos folders, separated by ':'" "$SYNOLOGY_DIRS")"
+        configure_nas_password
     fi
 
     write_env_file
@@ -151,7 +191,7 @@ echo "🖼️  Setting up Weekly Photo Selector System..."
 
 mkdir -p "$SYSTEM_DIR/selections_metadata" "$SYSTEM_DIR/logs"
 cp "$SCRIPT_DIR/select_and_print_photos.py" \
-   "$SCRIPT_DIR/ollama_client.py" \
+   "$SCRIPT_DIR/vision_rating.py" \
    "$SCRIPT_DIR/photo_sources.py" \
    "$SCRIPT_DIR/test_photo_rating.py" \
    "$SCRIPT_DIR/requirements.txt" \
@@ -162,8 +202,8 @@ echo "📋 Copied scripts to $SYSTEM_DIR"
 if [ ! -f "$SYSTEM_DIR/config.json" ]; then
     cat > "$SYSTEM_DIR/config.json" << 'EOF'
 {
-  "max_photos_to_select": 5,
-  "print_options": {"media": "na_index-4x6_4x6in"}
+  "max_photos_to_select": 1,
+  "print_options": {"PageSize": "4x6.Borderless"}
 }
 EOF
     echo "📝 Created $SYSTEM_DIR/config.json"
@@ -185,25 +225,7 @@ echo "🐍 Creating virtualenv and installing Python dependencies..."
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install --quiet --upgrade pip
 "$VENV/bin/pip" install --quiet -r "$SYSTEM_DIR/requirements.txt"
-
-echo "🤖 Checking Ollama..."
-if ! command -v ollama > /dev/null; then
-    echo "❌ Ollama is not installed. Install it with: brew install ollama"
-    echo "   Then re-run this script."
-    exit 1
-fi
-if ! curl -sf http://localhost:11434/api/tags > /dev/null; then
-    echo "   Starting Ollama..."
-    ollama serve > "$SYSTEM_DIR/logs/ollama.log" 2>&1 &
-    for _ in $(seq 1 15); do
-        curl -sf http://localhost:11434/api/tags > /dev/null && break
-        sleep 1
-    done
-fi
-if ! ollama list | grep -q "^${VISION_MODEL%:latest}"; then
-    echo "📥 Downloading $VISION_MODEL (several GB)..."
-    ollama pull "$VISION_MODEL"
-fi
+rm -f "$SYSTEM_DIR/ollama_client.py"  # from the Ollama version
 
 # Runner used by launchd and for manual runs. Pass --test to skip printing.
 cat > "$SYSTEM_DIR/run_weekly_selection.sh" << 'EOF'
@@ -236,15 +258,6 @@ SYSTEM_DIR="$HOME/weekly-photo-selector"
 cd "$SYSTEM_DIR" || exit 1
 
 echo "=== Starting weekly photo selection at $(date)"
-
-if ! curl -sf http://localhost:11434/api/tags > /dev/null; then
-    echo "Starting Ollama..."
-    ollama serve >> "$SYSTEM_DIR/logs/ollama.log" 2>&1 &
-    for _ in $(seq 1 30); do
-        curl -sf http://localhost:11434/api/tags > /dev/null && break
-        sleep 1
-    done
-fi
 
 "$SYSTEM_DIR/venv/bin/python" select_and_print_photos.py "$@"
 status=$?
@@ -283,9 +296,9 @@ cat > "$PLIST" << EOF
     <key>StartCalendarInterval</key>
     <dict>
         <key>Weekday</key>
-        <integer>0</integer>
+        <integer>$SCHEDULE_WEEKDAY</integer>
         <key>Hour</key>
-        <integer>22</integer>
+        <integer>$SCHEDULE_HOUR</integer>
         <key>Minute</key>
         <integer>0</integer>
     </dict>
@@ -298,7 +311,11 @@ cat > "$PLIST" << EOF
 EOF
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "⏰ Scheduled with launchd: Sundays at 10:00 PM local time"
+echo "⏰ Scheduled with launchd: Fridays at 3:00 PM local time"
+mac_tz="$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')"
+if [ "$mac_tz" != "$SCHEDULE_TZ" ]; then
+    echo "   ⚠️  This Mac's time zone is $mac_tz, not $SCHEDULE_TZ, so the job runs at 3 PM $mac_tz."
+fi
 
 if lpstat -p 2>/dev/null | grep -qi canon; then
     echo "🖨️  A Canon printer is configured. Run ./setup_canon_printer.sh to link it to the selector."
@@ -316,7 +333,7 @@ echo "   • Selection history: $SYSTEM_DIR/selections_metadata/"
 echo ""
 echo "Next steps:"
 echo "   1. ./setup_canon_printer.sh"
-echo "   2. $SYSTEM_DIR/venv/bin/python $SYSTEM_DIR/test_photo_rating.py"
+echo "   2. $SYSTEM_DIR/venv/bin/python $SYSTEM_DIR/test_photo_rating.py  (checks Vision and the NAS)"
 echo "   3. $SYSTEM_DIR/test_selection.sh"
 echo ""
 load_env_values
@@ -327,7 +344,9 @@ if [ "$SOURCE" = amazon ] && { [ -z "$SESSION_ID" ] || [ -z "$UBID" ] || [ -z "$
     echo "   ⚠️  The Amazon cookies aren't set yet, so the weekly run will fail until they are."
 fi
 if [ "$SOURCE" = synology ]; then
-    echo "   The NAS share must be mounted at ~/nas-home when the job runs. If the scan"
-    echo "   can't read it, give /bin/bash Full Disk Access in System Settings >"
-    echo "   Privacy & Security."
+    echo "   Each run mounts //$NAS_USER@$NAS_HOST/$NAS_SHARE at ~/nas-home (unless it's already"
+    echo "   mounted) using the password in your login Keychain."
+    if ! security find-internet-password -s "$NAS_HOST" -a "$NAS_USER" > /dev/null 2>&1; then
+        echo "   ⚠️  No Keychain password for $NAS_USER@$NAS_HOST yet. Run ./setup_photo_selector.sh --configure."
+    fi
 fi

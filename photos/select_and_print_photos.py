@@ -3,8 +3,8 @@
 Weekly Photo Selector and Printer
 
 Finds photos taken in the past week in Synology Photos on the NAS (the
-default) or Amazon Photos, rates them with a local Ollama vision model, and
-prints the best ones on the Canon PIXMA G620.
+default) or Amazon Photos, rates them on this Mac with Apple's Vision
+framework, and prints the best one on the Canon PIXMA G620.
 
 Settings live in ~/weekly-photo-selector/config.json (see DEFAULT_CONFIG);
 any key left out uses the default below. Environment variables, or the same
@@ -24,10 +24,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PIL import Image, ImageOps
+import io
 
-from ollama_client import OllamaClient, OllamaError, encode_image_base64
+from PIL import Image, ImageCms, ImageOps
+
 from photo_sources import SOURCES, Photo, PhotoSourceError, make_source
+from vision_rating import VisionError, check_available, rate_image
 
 SYSTEM_DIR = Path.home() / "weekly-photo-selector"
 ENV_FILE = Path(os.environ.get("PHOTO_SELECTOR_ENV", SYSTEM_DIR / "photo-selector.env"))
@@ -62,19 +64,38 @@ DEFAULT_CONFIG = {
     # Sign-in cookies copied from a browser signed in to Amazon Photos (see README).
     # "cookies" (a dict of cookie name -> value), when set, is used instead of the file.
     "amazon_photos": {"cookies_file": str(SYSTEM_DIR / "amazon_cookies.json"), "cookies": None},
-    # Synology Photos folders on the mounted NAS, used when photo_source is "synology".
+    # Synology Photos folders, used when photo_source is "synology".
     "photo_dirs": ["~/nas-home/Photos/MobileBackup", "~/nas-home/Photos/phockup"],
-    # Tried in order; only models that can actually see images are listed.
-    "vision_models": ["llama3.2-vision:latest", "llava:latest"],
-    "ollama_url": "http://localhost:11434",
+    # The NAS's SMB share, mounted at mount_point if it isn't mounted already.
+    # user null means your Mac user name. host null turns auto-mounting off.
+    # The password comes from the login Keychain (setup --configure saves it).
+    "nas": {"host": "192.168.1.182", "user": None, "share": "home", "mount_point": "~/nas-home"},
     "metadata_dir": str(SYSTEM_DIR / "selections_metadata"),
     "log_dir": str(SYSTEM_DIR / "logs"),
     # Set by setup_canon_printer.sh; check with `lpstat -p`.
     "printer_name": "Canon_G620",
     # Passed to lpr as `-o key=value`; null values are skipped.
-    # See `lpoptions -p <printer> -l` for valid values, e.g. media "na_index-4x6_4x6in".
-    "print_options": {"fit-to-page": "true", "print-quality": "5", "media": None},
-    "max_photos_to_select": 5,
+    # See `lpoptions -p <printer> -l` for valid values. "4x6.Borderless" prints
+    # edge to edge; use "4x6" for white margins. Set either PageSize or media, not both.
+    # MediaType null prints with the paper type registered on the printer. If
+    # it's set and differs from what's registered (e.g. Com.canon.mtgr, Photo
+    # Paper Plus Glossy II, while the printer has plain paper registered), the
+    # printer stops and waits for a button press.
+    "print_options": {"PageSize": "4x6.Borderless", "MediaType": None,
+                      "print-scaling": "fill", "print-quality": "5", "media": None},
+    # The paper's long-side/short-side ratio: 1.5 for 4x6, 1.4 for 5x7.
+    "paper_aspect": 1.5,
+    # How a photo of a different shape (iPhone photos are 4:3) goes on the paper:
+    # "pad": the whole photo, centered, with even white space at both ends;
+    # "crop": fills the paper, trimming equally from both ends;
+    # null: send the photo as it is and let the printer place it.
+    "fit_to_paper": "pad",
+    # Resize to exactly this many pixels on the long side before printing
+    # (paper's long side in inches x the printer's 600 dpi; 3600 for 4x6),
+    # rather than leaving it to the printer's simpler scaler. Never enlarges.
+    # null sends the photo at full resolution.
+    "print_long_side_px": 3600,
+    "max_photos_to_select": 1,
     "family_photo_focus": True,
     "min_family_score": 6,
     "prefer_multiple_people": True,
@@ -83,9 +104,16 @@ DEFAULT_CONFIG = {
     # treated as part of the same burst and skipped.
     "burst_window_seconds": 10,
     "skip_previously_printed": True,
+    # Also consider photos taken up to this many days before the week if no
+    # earlier run saw them, e.g. taken Thursday but backed up after Friday's
+    # run. Photos an earlier run already rated don't compete again. 0 turns it off.
+    "late_arrival_days": 7,
 }
 
 logger = logging.getLogger("photo_selector")
+
+# Settings from the Ollama version, ignored with a warning instead of an error.
+RETIRED_KEYS = {"vision_models", "ollama_url", "crop_to_aspect"}
 
 # Environment variables that override config.json. Set them in the shell or
 # in photo-selector.env.
@@ -93,6 +121,9 @@ ENV_OVERRIDES = {
     "PHOTO_SELECTOR_SOURCE": "photo_source: synology or amazon",
     "PHOTO_SELECTOR_PRINTER": "printer_name",
     "SYNOLOGY_PHOTO_DIRS": "photo_dirs, separated by ':'",
+    "SYNOLOGY_NAS_HOST": "nas.host; empty in config.json turns auto-mounting off",
+    "SYNOLOGY_NAS_USER": "nas.user",
+    "SYNOLOGY_NAS_SHARE": "nas.share",
     "AMAZON_PHOTOS_SESSION_ID": "the session-id cookie",
     "AMAZON_PHOTOS_UBID": "the ubid-main (or ubid-acb<region>) cookie",
     "AMAZON_PHOTOS_AT": "the at-main (or at-acb<region>) cookie",
@@ -126,6 +157,11 @@ def apply_env_overrides(config: dict) -> None:
         config["printer_name"] = env["PHOTO_SELECTOR_PRINTER"]
     if env.get("SYNOLOGY_PHOTO_DIRS"):
         config["photo_dirs"] = [d for d in env["SYNOLOGY_PHOTO_DIRS"].split(":") if d.strip()]
+    nas = dict(config["nas"])
+    for var, key in (("SYNOLOGY_NAS_HOST", "host"), ("SYNOLOGY_NAS_USER", "user"), ("SYNOLOGY_NAS_SHARE", "share")):
+        if env.get(var):
+            nas[key] = env[var].strip()
+    config["nas"] = nas
     amazon = dict(config["amazon_photos"])
     if env.get("AMAZON_PHOTOS_COOKIES_FILE"):
         amazon["cookies_file"] = env["AMAZON_PHOTOS_COOKIES_FILE"]
@@ -140,6 +176,9 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     if path.exists():
         with open(path) as f:
             user_config = json.load(f)
+        for key in RETIRED_KEYS & set(user_config):
+            print(f"Note: ignoring '{key}' in {path}; it is no longer used (see the README)", file=sys.stderr)
+            del user_config[key]
         unknown = set(user_config) - set(DEFAULT_CONFIG)
         if unknown:
             raise ValueError(f"Unknown keys in {path}: {sorted(unknown)}")
@@ -167,67 +206,10 @@ def setup_logging(log_dir: Path) -> None:
     )
 
 
-def to_score(value, default: Optional[int] = None) -> Optional[int]:
-    """Coerce a model-supplied score ("8", 8.0, 8) to an int in 1..10."""
-    try:
-        return max(1, min(10, round(float(value))))
-    except (TypeError, ValueError):
-        return default
-
-
 def to_bool(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"true", "yes", "1"}
     return bool(value)
-
-
-FAMILY_PROMPT = """Rate this photo on a scale of 1-10 for family memory value and printing quality. Consider:
-1. Family content and emotional significance:
-   - Clear faces of family members (especially children)
-   - Genuine emotions, smiles, laughter, or meaningful expressions
-   - Family interactions, bonding moments, milestones
-   - Special occasions, holidays, vacations, everyday precious moments
-2. Memory worthiness:
-   - Will this be treasured in 5-10 years?
-   - Does it capture personality or a special moment in time?
-3. Print quality:
-   - Good focus and lighting on faces
-   - Composition that works well for physical printing
-   - Not blurry, overexposed, or technically poor
-
-Give LOWER scores (1-4) to photos without clear people, blurry faces, poor
-lighting on people, screenshots, memes, documents, or generic landscape/food
-photos without family context.
-
-Give HIGHER scores (7-10) to clear, well-lit photos of family members,
-emotional moments, celebrations, milestones, and images that tell a family story.
-
-Respond with JSON only, using numbers for scores:
-{
-    "score": <integer 1-10>,
-    "reasoning": "<brief explanation focusing on family memory value>",
-    "family_content": <integer 1-10>,
-    "emotional_impact": <integer 1-10>,
-    "print_quality": <integer 1-10>,
-    "memory_worthiness": <integer 1-10>,
-    "people_count": <integer number of people clearly visible>,
-    "children_present": <true or false>
-}"""
-
-GENERAL_PROMPT = """Rate this photo on a scale of 1-10 for printing quality and emotional impact. Consider:
-1. Technical quality (focus, exposure, composition)
-2. Emotional impact and memorability
-3. Print worthiness (how good it would look printed)
-4. Uniqueness and interest
-
-Respond with JSON only, using numbers for scores:
-{
-    "score": <integer 1-10>,
-    "reasoning": "<brief explanation>",
-    "technical_quality": <integer 1-10>,
-    "emotional_impact": <integer 1-10>,
-    "print_worthiness": <integer 1-10>
-}"""
 
 
 class PhotoSelector:
@@ -237,8 +219,8 @@ class PhotoSelector:
         self.metadata_dir = Path(os.path.expanduser(config["metadata_dir"]))
         self.metadata_dir.mkdir(parents=True, exist_ok=True)
         self.history_file = self.metadata_dir / "printed_history.json"
-        self.ollama = OllamaClient(config["ollama_url"])
-        self.model: Optional[str] = None
+        # sha256 -> capture time of every photo a completed run has considered.
+        self.seen_file = self.metadata_dir / "seen_history.json"
         self.week_start, self.week_end = self.get_week_range()
         self.attempted = 0  # photos sent for rating in the last select_top_photos() call
 
@@ -246,56 +228,75 @@ class PhotoSelector:
 
     @staticmethod
     def get_week_range(now: Optional[datetime] = None) -> Tuple[datetime, datetime]:
-        """The 7 full days ending at midnight tonight.
+        """The 7 days up to now.
 
-        Run on Sunday this covers Monday 00:00 through Sunday 23:59, so weekly
-        runs neither overlap nor leave gaps.
+        Run every Friday at 3 PM this covers photos taken from last Friday 3 PM
+        up to today 3 PM, so photos taken on Friday afternoon or evening count
+        toward next week. A late run (the Mac was asleep) overlaps the next one a little;
+        the print history keeps the same photo from being printed twice.
         """
         now = now or datetime.now()
-        week_end = datetime(now.year, now.month, now.day) + timedelta(days=1)
-        week_start = week_end - timedelta(days=7)
-        return week_start, week_end
+        return now - timedelta(days=7), now
 
-    def collect_weekly_photos(self, workdir: Path) -> List[Photo]:
-        """Photos taken during the week, with exact duplicates removed."""
-        source = make_source(self.config)
+    def collect_weekly_photos(self, source, workdir: Path) -> List[Photo]:
+        """Photos taken during the week (by EXIF date), plus late arrivals, with exact duplicates removed.
+
+        A late arrival was taken in the `late_arrival_days` before the week but
+        wasn't on the NAS (or in Amazon Photos) when the previous run looked, so
+        no completed run has considered it. Until one run has finished there is
+        nothing to compare against, so the first run looks at the week only.
+        """
         logger.info(
-            f"Selecting photos from {self.week_start:%Y-%m-%d} to "
-            f"{self.week_end - timedelta(days=1):%Y-%m-%d} in {source.name}"
+            f"Selecting photos taken from {self.week_start:%Y-%m-%d %H:%M} to "
+            f"{self.week_end:%Y-%m-%d %H:%M} in {source.name}"
         )
-        photos = source.collect(self.week_start, self.week_end, workdir)
-        logger.info(f"Found {len(photos)} unique photos from the past week")
-        return photos
+        late_days = self.config["late_arrival_days"]
+        seen = self.load_seen() if late_days > 0 and self.seen_file.exists() else None
+        if seen is None:
+            photos = source.collect(self.week_start, self.week_end, workdir)
+            logger.info(f"Found {len(photos)} unique photos taken in the past week")
+            return photos
+
+        earliest = self.week_start - timedelta(days=late_days)
+        found = source.collect(earliest, self.week_end, workdir)
+        this_week = [p for p in found if p.taken >= self.week_start]
+        late = [p for p in found if p.taken < self.week_start and p.sha256 not in seen]
+        logger.info(f"Found {len(this_week)} unique photos taken in the past week")
+        if late:
+            logger.info(
+                f"Also including {len(late)} photos taken since {earliest:%Y-%m-%d %H:%M} "
+                "that arrived after the last run"
+            )
+        return this_week + late
+
+    def load_seen(self) -> Dict[str, datetime]:
+        try:
+            raw = json.loads(self.seen_file.read_text())
+            return {sha: datetime.fromisoformat(taken) for sha, taken in raw.items()}
+        except (OSError, ValueError, AttributeError) as e:
+            logger.warning(f"Could not read {self.seen_file}: {e}")
+            return {}
+
+    def record_seen(self, photos: List[Photo]) -> None:
+        """Remember the photos this run considered, so later runs don't count them as late arrivals.
+
+        Entries too old to fall inside any future window are dropped to keep the file small.
+        """
+        seen = self.load_seen() if self.seen_file.exists() else {}
+        seen.update({p.sha256: p.taken for p in photos})
+        cutoff = self.week_start - timedelta(days=self.config["late_arrival_days"] + 7)
+        data = {sha: taken.isoformat() for sha, taken in sorted(seen.items()) if taken >= cutoff}
+        self.seen_file.write_text(json.dumps(data, indent=2))
 
     # ----- rating -----------------------------------------------------------
 
     def rate_photo(self, photo: Photo) -> Optional[Dict]:
-        """Return a normalized rating dict, or None if the photo couldn't be rated."""
+        """Return a rating dict, or None if the photo couldn't be rated."""
         try:
-            image_b64 = encode_image_base64(photo.path)
-        except Exception as e:
-            logger.warning(f"Could not open {photo.path.name}: {e}")
-            return None
-
-        prompt = FAMILY_PROMPT if self.config["family_photo_focus"] else GENERAL_PROMPT
-        try:
-            raw = self.ollama.generate_json(self.model, prompt, image_b64)
-        except OllamaError as e:
+            rating = rate_image(photo.path, self.config["family_photo_focus"])
+        except Exception as e:  # unreadable file, or Vision failed on it
             logger.warning(f"Could not rate {photo.path.name}: {e}")
             return None
-
-        score = to_score(raw.get("score"))
-        if score is None:
-            logger.warning(f"No valid score for {photo.path.name}: {raw}")
-            return None
-
-        rating = dict(raw)
-        rating["score"] = score
-        rating["reasoning"] = str(raw.get("reasoning") or "")
-        for key in ("family_content", "emotional_impact", "print_quality", "memory_worthiness",
-                    "technical_quality", "print_worthiness"):
-            if key in raw:
-                rating[key] = to_score(raw[key])
 
         if self.config["family_photo_focus"]:
             rating = self.apply_family_adjustments(rating)
@@ -325,6 +326,7 @@ class PhotoSelector:
 
         if boost:
             rating["score"] = min(rating["score"] + boost, 10)
+            rating["score_exact"] = min(rating["score_exact"] + boost, 10.0)
             rating["reasoning"] += f" (boosted +{boost} for: {', '.join(reasons)})"
         return rating
 
@@ -369,7 +371,7 @@ class PhotoSelector:
             logger.info("Nothing new to rate")
             return [], 0
 
-        logger.info(f"Rating {len(photos)} photos with {self.model}...")
+        logger.info(f"Rating {len(photos)} photos with Apple Vision...")
         rated: List[Photo] = []
         for i, photo in enumerate(photos, 1):
             logger.info(f"Processing photo {i}/{len(photos)}: {photo.path.name}")
@@ -389,7 +391,8 @@ class PhotoSelector:
             logger.info(f"{len(rated) - len(eligible)} photos excluded for low family content")
 
         selected: List[Photo] = []
-        for photo in sorted(eligible, key=lambda p: p.score, reverse=True):
+        # score_exact breaks ties between photos with the same rounded score.
+        for photo in sorted(eligible, key=lambda p: p.rating.get("score_exact", p.score), reverse=True):
             if any(abs(photo.taken - s.taken) <= burst for s in selected):
                 logger.debug(f"Skipping {photo.path.name}: same burst as a selected photo")
                 continue
@@ -408,9 +411,9 @@ class PhotoSelector:
         summary_file = self.metadata_dir / f"selection_{timestamp}.json"
         summary = {
             "selection_date": timestamp,
-            "week_range": f"{self.week_start:%Y-%m-%d} to {self.week_end - timedelta(days=1):%Y-%m-%d}",
+            "week_range": f"{self.week_start:%Y-%m-%d %H:%M} to {self.week_end:%Y-%m-%d %H:%M}",
             "photo_source": self.config["photo_source"],
-            "model": self.model,
+            "rated_with": "Apple Vision",
             "test_mode": self.test_mode,
             "total_photos_found": found,
             "total_photos_rated": rated,
@@ -456,16 +459,81 @@ class PhotoSelector:
         return cmd
 
     @staticmethod
-    def to_print_jpeg(source: Path, dest: Path) -> None:
-        """Write a print-ready JPEG: correct orientation, RGB, full resolution.
+    def pad_to_aspect(img: Image.Image, aspect: float) -> Image.Image:
+        """Center the whole photo on a white page of long/short ratio `aspect`.
+
+        A 4:3 photo on 4x6 paper gets about 1/3 inch of white at each end of its
+        long side, and every print looks the same whichever way it's turned.
+        """
+        w, h = img.size
+        long_side, short_side = max(w, h), min(w, h)
+        if long_side / short_side < aspect:  # too square: lengthen the long side
+            long_side = round(short_side * aspect)
+        else:  # too long: widen the short side
+            short_side = round(long_side / aspect)
+        page_w, page_h = (long_side, short_side) if w >= h else (short_side, long_side)
+        page = Image.new("RGB", (page_w, page_h), "white")
+        page.paste(img, ((page_w - w) // 2, (page_h - h) // 2))
+        return page
+
+    @staticmethod
+    def crop_to_aspect(img: Image.Image, aspect: float) -> Image.Image:
+        """Center-crop to long/short side ratio `aspect`, keeping the photo's orientation.
+
+        A 4:3 iPhone photo on 3:2 paper loses about 5% at each end of its long side.
+        """
+        w, h = img.size
+        long_side, short_side = max(w, h), min(w, h)
+        if long_side / short_side > aspect:  # too long: trim the long side
+            long_side = round(short_side * aspect)
+        else:  # too square: trim the short side
+            short_side = round(long_side / aspect)
+        new_w, new_h = (long_side, short_side) if w >= h else (short_side, long_side)
+        left, top = (w - new_w) // 2, (h - new_h) // 2
+        return img.crop((left, top, left + new_w, top + new_h))
+
+    SRGB_PROFILE = ImageCms.createProfile("sRGB")
+
+    @classmethod
+    def to_srgb(cls, img: Image.Image, icc_profile: Optional[bytes]) -> Image.Image:
+        """Convert from the photo's colour profile (Display P3 on iPhones) to sRGB.
+
+        The G620 decodes JPEGs itself and only understands sRGB; it ignores
+        embedded profiles, so P3 colours would otherwise print duller.
+        """
+        if icc_profile and img.mode in ("RGB", "CMYK"):
+            try:
+                source = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))
+                return ImageCms.profileToProfile(
+                    img, source, cls.SRGB_PROFILE,
+                    renderingIntent=ImageCms.Intent.PERCEPTUAL, outputMode="RGB",
+                )
+            except (ImageCms.PyCMSError, OSError) as e:
+                logger.warning(f"Could not convert colour profile, printing as-is: {e}")
+        return img.convert("RGB") if img.mode != "RGB" else img
+
+    def to_print_jpeg(self, source: Path, dest: Path) -> None:
+        """Write a print-ready sRGB JPEG: upright, cropped to the paper's shape
+        or padded with white to it (fit_to_paper), and resized to the printer's
+        resolution (print_long_side_px).
 
         CUPS can't reliably handle HEIC, and EXIF orientation is often ignored.
         """
         with Image.open(source) as img:
+            icc_profile = img.info.get("icc_profile")
             img = ImageOps.exif_transpose(img)
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-            img.save(dest, format="JPEG", quality=95)
+            img = self.to_srgb(img, icc_profile)
+            fit, aspect = self.config["fit_to_paper"], self.config["paper_aspect"]
+            if fit == "pad":
+                img = self.pad_to_aspect(img, aspect)
+            elif fit == "crop":
+                img = self.crop_to_aspect(img, aspect)
+            long_side = self.config["print_long_side_px"]
+            if long_side and max(img.size) > long_side:
+                scale = long_side / max(img.size)
+                img = img.resize((round(img.width * scale), round(img.height * scale)), Image.Resampling.LANCZOS)
+            # 4:4:4 keeps full colour detail; the default 4:2:0 halves it.
+            img.save(dest, format="JPEG", quality=95, subsampling=0, icc_profile=ImageCms.ImageCmsProfile(self.SRGB_PROFILE).tobytes())
 
     def print_photos(self, photos: List[Photo]) -> List[Photo]:
         """Send photos to the printer. Returns the ones successfully queued."""
@@ -510,24 +578,32 @@ class PhotoSelector:
     def run(self) -> int:
         logger.info("Starting weekly photo selection and printing")
         try:
-            self.model = self.ollama.pick_vision_model(self.config["vision_models"])
-        except OllamaError as e:
+            check_available()
+        except VisionError as e:
             logger.error(str(e))
             return 1
-        logger.info(f"Using vision model: {self.model}")
 
+        source = make_source(self.config)
         # Amazon photos are downloaded here; it's removed once printing is done.
+        # A NAS share mounted for this run is unmounted by close().
         with tempfile.TemporaryDirectory(prefix="photo-selector-") as workdir:
             try:
-                photos = self.collect_weekly_photos(Path(workdir))
+                photos = self.collect_weekly_photos(source, Path(workdir))
+                code = self.select_and_print(photos)
+                # Only a completed real run counts: after a failed or test run,
+                # the next run still treats these photos as unseen.
+                if code == 0 and not self.test_mode:
+                    self.record_seen(photos)
+                return code
             except PhotoSourceError as e:
                 logger.error(str(e))
                 return 1
-            return self.select_and_print(photos)
+            finally:
+                source.close()
 
     def select_and_print(self, photos: List[Photo]) -> int:
         if not photos:
-            logger.warning("No photos found for the past week")
+            logger.warning("No photos taken in the past week were found")
             return 0
 
         selected, rated = self.select_top_photos(photos)

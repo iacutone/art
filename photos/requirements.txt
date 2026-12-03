@@ -1,3 +1,5 @@
 Pillow>=10.0
 pillow-heif>=0.16
 requests>=2.31
+pyobjc-framework-Vision>=10.3
+pyobjc-framework-Quartz>=10.3
